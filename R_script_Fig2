@@ -1,0 +1,684 @@
+# ============================================================
+# Merged_FB_raw.csv
+# DESeq2 analysis and MHC class II-related gene heatmaps
+#
+# Comparisons:
+#   Old_mFbpos vs Old_mFbneg
+#   Old_mFbpos vs Young_mFb
+#
+# Heatmaps:
+#   1. All 8 individual samples
+#   2. Group averages (Young_mFb, Old_mFbneg, Old_mFbpos)
+#
+# IMPORTANT:
+# This script follows the previous analysis decision to replace
+# NA values in the merged count table with 0. Confirm that these
+# NAs represent true zero counts, rather than genes missing because
+# of inconsistent gene annotations between source files.
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 0. Packages
+# ------------------------------------------------------------
+
+required_packages <- c(
+  "DESeq2",
+  "ggplot2",
+  "pheatmap"
+)
+
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    if (pkg == "DESeq2") {
+      if (!requireNamespace("BiocManager", quietly = TRUE)) {
+        install.packages("BiocManager")
+      }
+      BiocManager::install("DESeq2")
+    } else {
+      install.packages(pkg)
+    }
+  }
+}
+
+library(DESeq2)
+library(ggplot2)
+library(pheatmap)
+
+
+# ------------------------------------------------------------
+# 1. Working directory and input file
+# ------------------------------------------------------------
+
+# Set this to the folder containing Merged_FB_raw.csv.
+# Example for macOS:
+# setwd("~/Desktop/Singlecell/RNAseq")
+
+# If the working directory is already correct, leave this line
+# commented out.
+# setwd("")
+
+input_file <- "Merged_FB_raw.csv"
+
+if (!file.exists(input_file)) {
+  stop(
+    "Cannot find ", input_file,
+    ". Set the working directory to the folder containing the CSV file."
+  )
+}
+
+output_dir <- "MHC_class_II_analysis"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+
+# ------------------------------------------------------------
+# 2. Read raw count data
+# ------------------------------------------------------------
+
+raw <- read.csv(
+  input_file,
+  row.names = 1,
+  check.names = FALSE
+)
+
+cat("Raw data dimensions:", dim(raw), "\n")
+cat("Sample names:\n")
+print(colnames(raw))
+
+
+# ------------------------------------------------------------
+# 3. Select the 8 mFb samples
+# ------------------------------------------------------------
+
+selected_samples <- c(
+  "Old_mFbneg_1",
+  "Old_mFbneg_2",
+  "Old_mFbneg_3",
+  "Old_mFbpos_1",
+  "Old_mFbpos_2",
+  "Old_mFbpos_3",
+  "Young_mFb_1",
+  "Young_mFb_2"
+)
+
+missing_samples <- setdiff(selected_samples, colnames(raw))
+
+if (length(missing_samples) > 0) {
+  stop(
+    "These required sample columns are missing: ",
+    paste(missing_samples, collapse = ", ")
+  )
+}
+
+count_matrix <- as.matrix(raw[, selected_samples, drop = FALSE])
+storage.mode(count_matrix) <- "numeric"
+
+# Previous analysis decision: replace NA with 0.
+na_count <- sum(is.na(count_matrix))
+cat("Number of NA values before replacement:", na_count, "\n")
+
+count_matrix[is.na(count_matrix)] <- 0
+
+# DESeq2 requires non-negative integer counts.
+if (any(count_matrix < 0, na.rm = TRUE)) {
+  stop("Negative values were found in the count matrix.")
+}
+
+count_matrix <- round(count_matrix)
+storage.mode(count_matrix) <- "integer"
+
+cat("Selected count matrix dimensions:", dim(count_matrix), "\n")
+
+
+# ------------------------------------------------------------
+# 4. Sample information
+# ------------------------------------------------------------
+
+sample_info <- data.frame(
+  sample = selected_samples,
+  group = c(
+    rep("Old_mFbneg", 3),
+    rep("Old_mFbpos", 3),
+    rep("Young_mFb", 2)
+  ),
+  row.names = selected_samples
+)
+
+sample_info$group <- factor(
+  sample_info$group,
+  levels = c("Young_mFb", "Old_mFbneg", "Old_mFbpos")
+)
+
+coldata <- sample_info
+
+# Confirm that count matrix columns and metadata rows match.
+stopifnot(identical(colnames(count_matrix), rownames(coldata)))
+
+
+# ------------------------------------------------------------
+# 5. Filter low-count genes
+# ------------------------------------------------------------
+
+# Keep genes with count >= 10 in at least 2 samples.
+keep <- rowSums(count_matrix >= 10) >= 2
+count_matrix_filtered <- count_matrix[keep, , drop = FALSE]
+
+cat(
+  "Genes before filtering:", nrow(count_matrix), "\n",
+  "Genes after filtering:", nrow(count_matrix_filtered), "\n"
+)
+
+
+# ------------------------------------------------------------
+# 6. DESeq2 analysis
+# ------------------------------------------------------------
+
+dds <- DESeqDataSetFromMatrix(
+  countData = count_matrix_filtered,
+  colData = coldata,
+  design = ~ group
+)
+
+# Young_mFb is the reference group.
+dds$group <- relevel(dds$group, ref = "Young_mFb")
+
+dds <- DESeq(dds)
+
+cat("DESeq2 result names:\n")
+print(resultsNames(dds))
+
+
+# ------------------------------------------------------------
+# 7. Differential expression comparisons
+# ------------------------------------------------------------
+
+# Old_mFbpos vs Old_mFbneg
+res_pos_vs_neg <- results(
+  dds,
+  contrast = c("group", "Old_mFbpos", "Old_mFbneg"),
+  alpha = 0.05
+)
+
+# Old_mFbpos vs Young_mFb
+res_pos_vs_young <- results(
+  dds,
+  contrast = c("group", "Old_mFbpos", "Young_mFb"),
+  alpha = 0.05
+)
+
+res_pos_vs_neg_df <- as.data.frame(res_pos_vs_neg)
+res_pos_vs_young_df <- as.data.frame(res_pos_vs_young)
+
+write.csv(
+  res_pos_vs_neg_df,
+  file = file.path(output_dir, "DEG_Old_mFbpos_vs_Old_mFbneg.csv")
+)
+
+write.csv(
+  res_pos_vs_young_df,
+  file = file.path(output_dir, "DEG_Old_mFbpos_vs_Young_mFb.csv")
+)
+
+cat(
+  "Significant genes (padj < 0.05), Old_mFbpos vs Old_mFbneg:",
+  sum(res_pos_vs_neg$padj < 0.05, na.rm = TRUE), "\n"
+)
+
+cat(
+  "Significant genes (padj < 0.05), Old_mFbpos vs Young_mFb:",
+  sum(res_pos_vs_young$padj < 0.05, na.rm = TRUE), "\n"
+)
+
+
+# ------------------------------------------------------------
+# 7-1. Volcano plot
+# Old_mFbpos vs Old_mFbneg
+# Label only the top 20 significant genes upregulated in Old_mFbpos
+# ------------------------------------------------------------
+
+# Install and load ggrepel for non-overlapping gene labels
+if (!requireNamespace("ggrepel", quietly = TRUE)) {
+  install.packages("ggrepel")
+}
+library(ggrepel)
+
+# Prepare data
+volcano_df <- as.data.frame(res_pos_vs_neg)
+volcano_df$gene <- rownames(volcano_df)
+
+# Remove genes with missing adjusted p-values or fold changes
+volcano_df <- volcano_df[
+  !is.na(volcano_df$padj) &
+    !is.na(volcano_df$log2FoldChange),
+]
+
+# Classify gene expression
+volcano_df$expression <- "Not significant"
+
+# Higher expression in Old_mFbpos
+volcano_df$expression[
+  volcano_df$padj < 0.05 &
+    volcano_df$log2FoldChange > 0
+] <- "Upregulated in Old_mFbpos"
+
+# Higher expression in Old_mFbneg
+volcano_df$expression[
+  volcano_df$padj < 0.05 &
+    volcano_df$log2FoldChange < 0
+] <- "Upregulated in Old_mFbneg"
+
+# Extract all significant genes upregulated in Old_mFbpos
+pos_upregulated <- volcano_df[
+  volcano_df$padj < 0.05 &
+    volcano_df$log2FoldChange > 0,
+]
+
+# Sort by adjusted p-value (smallest first)
+pos_upregulated <- pos_upregulated[
+  order(pos_upregulated$padj),
+]
+
+# Save all significant Old_mFbpos-upregulated genes
+write.csv(
+  pos_upregulated,
+  file = file.path(
+    output_dir,
+    "Upregulated_genes_Old_mFbpos.csv"
+  ),
+  row.names = FALSE
+)
+
+# Select the top 20 genes for labels on the Volcano plot
+# If fewer than 20 genes are significant, all available genes are labeled.
+top20_genes <- head(pos_upregulated, 20)
+
+# Create Volcano plot
+p_volcano <- ggplot(
+  volcano_df,
+  aes(
+    x = log2FoldChange,
+    y = -log10(pmax(padj, 1e-300)),
+    color = expression
+  )
+) +
+  geom_point(
+    size = 3,
+    alpha = 0.8
+  ) +
+  geom_text_repel(
+    data = top20_genes,
+    aes(label = gene),
+    size = 6,
+    fontface = "bold",
+    color = "black",
+    max.overlaps = Inf,
+    box.padding = 0.7,
+    point.padding = 0.5,
+    force = 2,
+    min.segment.length = 0
+  ) +
+  scale_color_manual(
+    values = c(
+      "Upregulated in Old_mFbpos" = "#D73027",
+      "Upregulated in Old_mFbneg" = "#4575B4",
+      "Not significant" = "grey75"
+    )
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    linewidth = 0.7
+  ) +
+  geom_hline(
+    yintercept = -log10(0.05),
+    linetype = "dashed",
+    linewidth = 0.7
+  ) +
+  labs(
+    title = "Old_mFbpos vs Old_mFbneg",
+    x = "log2 Fold Change",
+    y = "-log10 adjusted p-value",
+    color = "Expression"
+  ) +
+  theme_classic(base_size = 22) +
+  theme(
+    plot.title = element_text(
+      size = 28,
+      face = "bold",
+      hjust = 0.5
+    ),
+    axis.title.x = element_text(
+      size = 25,
+      face = "bold"
+    ),
+    axis.title.y = element_text(
+      size = 25,
+      face = "bold"
+    ),
+    axis.text.x = element_text(
+      size = 21,
+      color = "black"
+    ),
+    axis.text.y = element_text(
+      size = 21,
+      color = "black"
+    ),
+    legend.title = element_text(
+      size = 21,
+      face = "bold"
+    ),
+    legend.text = element_text(size = 19),
+    legend.key.size = grid::unit(1.2, "cm")
+  )
+
+# Save Volcano plot
+ggplot2::ggsave(
+  filename = file.path(
+    output_dir,
+    "Volcano_Old_mFbpos_Top20.png"
+  ),
+  plot = p_volcano,
+  width = 12,
+  height = 10,
+  dpi = 300
+)
+
+# Display Volcano plot in the R plotting window
+print(p_volcano)
+
+cat("Number of labeled genes:", nrow(top20_genes), "\n")
+cat("Volcano plot completed.\n")
+
+
+# ------------------------------------------------------------
+# 8. Log2 fold-change shrinkage
+# ------------------------------------------------------------
+
+res_shrink_neg <- lfcShrink(
+  dds,
+  contrast = c("group", "Old_mFbpos", "Old_mFbneg"),
+  res = res_pos_vs_neg,
+  type = "normal"
+)
+
+res_shrink_young <- lfcShrink(
+  dds,
+  contrast = c("group", "Old_mFbpos", "Young_mFb"),
+  res = res_pos_vs_young,
+  type = "normal"
+)
+
+shrink_neg_df <- as.data.frame(res_shrink_neg)
+shrink_young_df <- as.data.frame(res_shrink_young)
+
+write.csv(
+  shrink_neg_df,
+  file = file.path(output_dir, "DEG_shrunken_Old_mFbpos_vs_Old_mFbneg.csv")
+)
+
+write.csv(
+  shrink_young_df,
+  file = file.path(output_dir, "DEG_shrunken_Old_mFbpos_vs_Young_mFb.csv")
+)
+
+
+# ------------------------------------------------------------
+# 9. Variance-stabilizing transformation
+# ------------------------------------------------------------
+
+vsd <- vst(dds, blind = TRUE)
+
+# Save the transformed expression matrix for later use.
+vst_matrix <- assay(vsd)
+
+write.csv(
+  vst_matrix,
+  file = file.path(output_dir, "VST_expression_matrix.csv")
+)
+
+
+# ------------------------------------------------------------
+# 10. PCA plot (optional QC)
+# ------------------------------------------------------------
+
+pca_data <- plotPCA(
+  vsd,
+  intgroup = "group",
+  returnData = TRUE
+)
+
+percentVar <- round(100 * attr(pca_data, "percentVar"))
+pca_data$sample <- rownames(pca_data)
+
+# Reverse the signs of PC1 and PC2
+pca_data$PC1 <- -pca_data$PC1
+pca_data$PC2 <- -pca_data$PC2
+
+p_pca <- ggplot(
+  pca_data,
+  aes(x = PC1, y = PC2, color = group, label = sample)
+) +
+  geom_point(size = 3) +
+  labs(
+    title = "PCA of mFb samples",
+    x = paste0("PC1: ", percentVar[1], "% variance"),
+    y = paste0("PC2: ", percentVar[2], "% variance")
+  ) +
+  theme_classic(base_family = "Arial") +
+  theme(
+    plot.title = element_text(size = 15, face = "bold", hjust = 0.5),
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    legend.position = "right"
+  )
+
+ggsave(
+  filename = file.path(output_dir, "PCA_mFb_samples.png"),
+  plot = p_pca,
+  width = 7,
+  height = 6,
+  dpi = 300
+)
+
+
+# ------------------------------------------------------------
+# 11. MHC class II-related gene list
+# ------------------------------------------------------------
+
+mhc2_genes <- c(
+  "H2-Aa",
+  "H2-Ab1",
+  "H2-Ea",
+  "H2-Eb1",
+  "H2-Eb2",
+  "Cd74",
+  "Ciita",
+  "H2-DMa",
+  "H2-DMb1",
+  "H2-DMb2",
+  "H2-Ob"
+)
+
+# Identify genes present in the VST matrix.
+mhc2_present <- intersect(
+  mhc2_genes,
+  rownames(vst_matrix)
+)
+
+mhc2_missing <- setdiff(
+  mhc2_genes,
+  mhc2_present
+)
+
+cat("MHC class II-related genes found:\n")
+print(mhc2_present)
+
+cat("MHC class II-related genes not found:\n")
+print(mhc2_missing)
+
+if (length(mhc2_present) == 0) {
+  stop(
+    "None of the requested MHC genes were found. ",
+    "Check the gene identifiers in the input file."
+  )
+}
+
+write.csv(
+  data.frame(
+    requested_gene = mhc2_genes,
+    present_in_data = mhc2_genes %in% mhc2_present
+  ),
+  file = file.path(output_dir, "MHC_gene_list_check.csv"),
+  row.names = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 12. Prepare MHC gene expression matrix
+# ------------------------------------------------------------
+
+mhc2_mat <- vst_matrix[mhc2_present, , drop = FALSE]
+
+# Sample order: Young -> Old_mFbneg -> Old_mFbpos
+sample_order <- c(
+  "Young_mFb_1",
+  "Young_mFb_2",
+  "Old_mFbneg_1",
+  "Old_mFbneg_2",
+  "Old_mFbneg_3",
+  "Old_mFbpos_1",
+  "Old_mFbpos_2",
+  "Old_mFbpos_3"
+)
+
+mhc2_mat <- mhc2_mat[, sample_order, drop = FALSE]
+
+
+# ------------------------------------------------------------
+# 13. Heatmap 1: all 8 individual samples
+# ------------------------------------------------------------
+
+# Z-score each gene across the 8 samples.
+mhc2_z <- t(scale(t(mhc2_mat)))
+
+# Remove genes with undefined Z-scores (e.g. zero variance).
+mhc2_z <- mhc2_z[complete.cases(mhc2_z), , drop = FALSE]
+
+if (nrow(mhc2_z) > 0) {
+  png(
+    filename = file.path(output_dir, "MHC_class_II_all_8_samples.png"),
+    width = 2400,
+    height = 1800,
+    res = 300
+  )
+
+  pheatmap(
+    mhc2_z,
+    cluster_rows = TRUE,
+    cluster_cols = FALSE,
+    scale = "none",
+    breaks = seq(-1.5, 1.5, length.out = 101),
+    color = colorRampPalette(
+      c("#08306B", "white", "#CB181D")
+    )(100),
+    border_color = NA,
+    fontsize = 12,
+    fontsize_row = 11,
+    fontsize_col = 12,
+    main = "MHC class II-related genes"
+  )
+
+  dev.off()
+} else {
+  warning("No genes remained for the individual-sample heatmap.")
+}
+
+
+# ------------------------------------------------------------
+# 14. Heatmap 2: group averages
+# ------------------------------------------------------------
+
+mhc2_means <- cbind(
+  Young_mFb = rowMeans(
+    mhc2_mat[, c("Young_mFb_1", "Young_mFb_2"), drop = FALSE]
+  ),
+
+  Old_mFbneg = rowMeans(
+    mhc2_mat[, c(
+      "Old_mFbneg_1",
+      "Old_mFbneg_2",
+      "Old_mFbneg_3"
+    ), drop = FALSE]
+  ),
+
+  Old_mFbpos = rowMeans(
+    mhc2_mat[, c(
+      "Old_mFbpos_1",
+      "Old_mFbpos_2",
+      "Old_mFbpos_3"
+    ), drop = FALSE]
+  )
+)
+
+# Z-score each gene across the three group means.
+mhc2_means_z <- t(scale(t(mhc2_means)))
+
+mhc2_means_z <- mhc2_means_z[
+  complete.cases(mhc2_means_z),
+  ,
+  drop = FALSE
+]
+
+if (nrow(mhc2_means_z) > 0) {
+  png(
+    filename = file.path(output_dir, "MHC_class_II_group_averages.png"),
+    width = 1800,
+    height = 1800,
+    res = 300
+  )
+
+  pheatmap(
+    mhc2_means_z,
+    cluster_rows = TRUE,
+    cluster_cols = FALSE,
+    scale = "none",
+    breaks = seq(-1.5, 1.5, length.out = 101),
+    color = colorRampPalette(
+      c("#08306B", "white", "#CB181D")
+    )(100),
+    border_color = NA,
+    fontsize = 12,
+    fontsize_row = 11,
+    fontsize_col = 13,
+    main = "MHC class II-related genes"
+  )
+
+  dev.off()
+} else {
+  warning("No genes remained for the group-average heatmap.")
+}
+
+
+# ------------------------------------------------------------
+# 15. Save key analysis objects
+# ------------------------------------------------------------
+
+saveRDS(
+  list(
+    dds = dds,
+    vsd = vsd,
+    res_pos_vs_neg = res_pos_vs_neg,
+    res_pos_vs_young = res_pos_vs_young,
+    res_shrink_neg = res_shrink_neg,
+    res_shrink_young = res_shrink_young,
+    mhc2_mat = mhc2_mat,
+    mhc2_z = mhc2_z,
+    mhc2_means = mhc2_means,
+    mhc2_means_z = mhc2_means_z
+  ),
+  file = file.path(output_dir, "mFb_DESeq2_MHC_analysis_objects.rds")
+)
+
+cat("\nAnalysis completed.\n")
+cat("Output folder:", normalizePath(output_dir), "\n")
+
