@@ -1,0 +1,658 @@
+
+# ============================================================
+# RNA-seq / UMI count analysis
+# DESeq2 + Targeted Gene Heatmaps
+#
+# Sample order:
+#   IAneg_GFPneg  (--)
+#   IApos_GFPneg  (+-)
+#   IApos_GFPpos  (++)
+#
+# Analysis:
+#   1. DESeq2 differential expression analysis
+#   2. VST normalization
+#   3. TEC / aaTEC targeted heatmap
+#   4. MHC class II-specific heatmap
+#   6. Pdpn expression analysis
+#
+# ============================================================
+
+
+# 1. Install and load packages
+# ------------------------------------------------------------
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+if (!requireNamespace("DESeq2", quietly = TRUE)) {
+  BiocManager::install("DESeq2")
+}
+
+if (!requireNamespace("pheatmap", quietly = TRUE)) {
+  install.packages("pheatmap")
+}
+
+library(DESeq2)
+library(pheatmap)
+
+
+# 2. Read count data
+# ------------------------------------------------------------
+
+count_data <- read.delim(
+  file.choose(),
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE
+)
+
+rownames(count_data) <- count_data$gene_id
+count_data$gene_id <- NULL
+
+count_matrix <- as.matrix(count_data)
+
+stopifnot(
+  all(is.finite(count_matrix)),
+  all(count_matrix >= 0),
+  all(count_matrix == round(count_matrix))
+)
+
+if (anyDuplicated(rownames(count_matrix))) {
+  stop("Duplicated gene IDs were detected.")
+}
+
+storage.mode(count_matrix) <- "integer"
+
+cat("Count matrix dimensions:\n")
+print(dim(count_matrix))
+
+
+# 3. Create sample information
+# ------------------------------------------------------------
+
+sample_names <- colnames(count_matrix)
+
+group <- sub(
+  "^mFb_(.*)_[0-9]+$",
+  "\\1",
+  sample_names
+)
+
+sample_info <- data.frame(
+  group = factor(
+    group,
+    levels = c(
+      "IAneg_GFPneg",
+      "IApos_GFPneg",
+      "IApos_GFPpos"
+    )
+  ),
+  row.names = sample_names
+)
+
+if (any(is.na(sample_info$group))) {
+  stop(
+    "Sample names could not be assigned to groups. ",
+    "Check sample names."
+  )
+}
+
+# Reorder samples: -- -> +- -> ++
+
+sample_order_all <- rownames(sample_info)[
+  order(sample_info$group)
+]
+
+count_matrix <- count_matrix[
+  ,
+  sample_order_all,
+  drop = FALSE
+]
+
+sample_info <- sample_info[
+  sample_order_all,
+  ,
+  drop = FALSE
+]
+
+cat("\nSample order:\n")
+
+print(data.frame(
+  Sample = colnames(count_matrix),
+  Group = sample_info$group
+))
+
+cat("\nNumber of samples per group:\n")
+print(table(sample_info$group))
+
+stopifnot(
+  identical(
+    colnames(count_matrix),
+    rownames(sample_info)
+  )
+)
+
+
+# 4. DESeq2 analysis
+# ------------------------------------------------------------
+
+dds <- DESeqDataSetFromMatrix(
+  countData = count_matrix,
+  colData = sample_info,
+  design = ~ group
+)
+
+# Remove low-expression genes
+
+dds <- dds[
+  rowSums(counts(dds)) >= 10,
+]
+
+cat("\nGenes remaining after filtering:\n")
+print(nrow(dds))
+
+# Run DESeq2
+
+dds <- DESeq(dds)
+
+
+# 5. Create output folder
+# ------------------------------------------------------------
+
+output_dir <- "DESeq2_results"
+
+dir.create(
+  output_dir,
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+
+# 6. Differential expression analysis
+# ------------------------------------------------------------
+
+# ++ vs +-
+
+res1 <- results(
+  dds,
+  contrast = c(
+    "group",
+    "IApos_GFPpos",
+    "IApos_GFPneg"
+  )
+)
+
+# ++ vs --
+
+res2 <- results(
+  dds,
+  contrast = c(
+    "group",
+    "IApos_GFPpos",
+    "IAneg_GFPneg"
+  )
+)
+
+# +- vs --
+
+res3 <- results(
+  dds,
+  contrast = c(
+    "group",
+    "IApos_GFPneg",
+    "IAneg_GFPneg"
+  )
+)
+
+
+# Export DESeq2 results
+
+export_deseq <- function(res, filename) {
+  
+  res_df <- as.data.frame(res)
+  
+  res_df$gene_id <- rownames(res_df)
+  
+  res_df <- res_df[
+    ,
+    c("gene_id", setdiff(names(res_df), "gene_id")),
+    drop = FALSE
+  ]
+  
+  write.csv(
+    res_df,
+    file.path(output_dir, filename),
+    row.names = FALSE
+  )
+}
+
+export_deseq(
+  res1,
+  "IApos_GFPpos_vs_IApos_GFPneg.csv"
+)
+
+export_deseq(
+  res2,
+  "IApos_GFPpos_vs_IAneg_GFPneg.csv"
+)
+
+export_deseq(
+  res3,
+  "IApos_GFPneg_vs_IAneg_GFPneg.csv"
+)
+
+
+# 7. Extract significant genes
+# ------------------------------------------------------------
+
+sig1 <- subset(
+  as.data.frame(res1),
+  !is.na(padj) &
+    padj < 0.05 &
+    abs(log2FoldChange) > 1
+)
+
+sig2 <- subset(
+  as.data.frame(res2),
+  !is.na(padj) &
+    padj < 0.05 &
+    abs(log2FoldChange) > 1
+)
+
+sig3 <- subset(
+  as.data.frame(res3),
+  !is.na(padj) &
+    padj < 0.05 &
+    abs(log2FoldChange) > 1
+)
+
+cat("\nSignificant genes:\n")
+cat("++ vs +-:", nrow(sig1), "\n")
+cat("++ vs --:", nrow(sig2), "\n")
+cat("+- vs --:", nrow(sig3), "\n")
+
+
+# Export significant genes
+
+write.csv(
+  data.frame(gene_id = rownames(sig1), sig1),
+  file.path(output_dir, "Significant_++_vs_+-.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(gene_id = rownames(sig2), sig2),
+  file.path(output_dir, "Significant_++_vs_--.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  data.frame(gene_id = rownames(sig3), sig3),
+  file.path(output_dir, "Significant_+-_vs_--.csv"),
+  row.names = FALSE
+)
+
+
+# 8. Define target gene sets
+# ------------------------------------------------------------
+
+# TEC-related genes
+
+TEC_genes <- c(
+  "Foxn1",
+  "Aire",
+  "Ccl21a"
+)
+
+# aaTEC-related genes
+
+aaTEC_genes <- c(
+  "Notch3",
+  "Olfm2",
+  "Spp1"
+)
+
+# Genes selected for the combined targeted heatmap
+
+selected_genes <- c(
+  "Ccl21a",
+  "Notch3",
+  "Olfm2",
+  "Spp1"
+)
+
+# MHC class II-related genes
+
+MHCII_genes <- c(
+  "H2-Aa",
+  "H2-Ab1",
+  "H2-Eb1",
+  "H2-DMa",
+  "H2-DMb1",
+  "H2-DMb2",
+  "Cd74",
+  "Ciita"
+)
+
+
+# 9. VST normalization
+# ------------------------------------------------------------
+
+vsd <- vst(
+  dds,
+  blind = FALSE
+)
+
+vst_matrix <- assay(vsd)
+
+cat("\nVST normalization completed.\n")
+
+
+# 10. Column annotation
+# ------------------------------------------------------------
+
+annotation_col <- data.frame(
+  Group = sample_info$group
+)
+
+rownames(annotation_col) <- rownames(sample_info)
+
+
+# 11. Function for row-wise Z-score
+# ------------------------------------------------------------
+
+make_zscore <- function(expression_matrix) {
+  
+  z <- t(
+    scale(
+      t(expression_matrix)
+    )
+  )
+  
+  # Remove genes with zero variance
+  
+  z <- z[
+    apply(
+      z,
+      1,
+      function(x) all(is.finite(x))
+    ),
+    ,
+    drop = FALSE
+  ]
+  
+  return(z)
+}
+
+
+# 12. Combined heatmap: MHC class II + TEC / aaTEC genes
+# ------------------------------------------------------------
+
+# Combine both gene sets (unique() prevents duplicated genes such as Ccl21a)
+combined_genes <- unique(c(
+  MHCII_genes,
+  selected_genes
+))
+
+detected_combined_genes <- intersect(
+  combined_genes,
+  rownames(vst_matrix)
+)
+
+cat("\nCombined heatmap genes detected:\n")
+print(detected_combined_genes)
+
+if (length(detected_combined_genes) > 0) {
+
+  combined_data <- vst_matrix[
+    detected_combined_genes,
+    ,
+    drop = FALSE
+  ]
+
+  # Calculate row-wise Z-score once for the complete gene set
+  combined_z <- make_zscore(combined_data)
+
+  if (nrow(combined_z) > 0) {
+
+    # Use one common, symmetric color scale for all genes
+    max_abs_z <- max(abs(combined_z), na.rm = TRUE)
+    if (!is.finite(max_abs_z) || max_abs_z == 0) {
+      max_abs_z <- 1
+    }
+
+    z_breaks <- seq(
+      -max_abs_z,
+      max_abs_z,
+      length.out = 101
+    )
+
+    pheatmap(
+      combined_z,
+      cluster_rows = FALSE,
+      cluster_cols = FALSE,
+      annotation_col = annotation_col,
+      show_rownames = TRUE,
+      show_colnames = TRUE,
+      fontsize_row = 10,
+      fontsize_col = 10,
+      color = colorRampPalette(
+        c("#45658D", "#F7F7F7", "#C91F2A")
+      )(100),
+      breaks = z_breaks,
+      border_color = NA,
+      main = "MHC class II and TEC / aaTEC-related genes",
+      filename = file.path(
+        output_dir,
+        "Combined_MHCII_TEC_aaTEC_heatmap.png"
+      ),
+      width = 9,
+      height = max(7, 0.28 * nrow(combined_z) + 3)
+    )
+
+  } else {
+    cat("Combined target genes have no variable expression.\\n")
+  }
+
+} else {
+  cat("No combined target genes were found.\\n")
+}
+
+
+# 16. Export normalized expression values
+# ------------------------------------------------------------
+
+# Obtain DESeq2 size-factor-normalized counts for downstream exports
+normalized_counts <- counts(dds, normalized = TRUE)
+
+# Target genes
+
+target_expression <- normalized_counts[
+  intersect(
+    selected_genes,
+    rownames(normalized_counts)
+  ),
+  ,
+  drop = FALSE
+]
+
+write.csv(
+  target_expression,
+  file.path(
+    output_dir,
+    "Target_gene_normalized_counts.csv"
+  )
+)
+
+# MHC class II genes
+# Recreate the detected MHC class II gene list for normalized-count export
+mhc_genes <- intersect(
+  MHCII_genes,
+  rownames(normalized_counts)
+)
+
+mhc_expression <- normalized_counts[
+  mhc_genes,
+  ,
+  drop = FALSE
+]
+
+write.csv(
+  mhc_expression,
+  file.path(
+    output_dir,
+    "MHC_class_II_normalized_counts.csv"
+  )
+)
+
+
+# 17. Export VST expression values
+# ------------------------------------------------------------
+
+write.csv(
+  vst_matrix[
+    ,
+    ,
+    drop = FALSE
+  ],
+  file.path(
+    output_dir,
+    "All_genes_VST_counts.csv"
+  )
+)
+
+
+# 18. Pdpn expression analysis
+# ------------------------------------------------------------
+
+if ("Pdpn" %in% rownames(normalized_counts)) {
+  
+  # Normalized expression per sample
+  
+  pdpn_counts <- normalized_counts[
+    "Pdpn",
+  ]
+  
+  cat("\nPdpn normalized expression:\n")
+  print(pdpn_counts)
+  
+  # Mean expression per group
+  
+  pdpn_mean <- tapply(
+    pdpn_counts,
+    sample_info$group,
+    mean
+  )
+  
+  cat("\nPdpn mean expression by group:\n")
+  print(pdpn_mean)
+  
+  # Export Pdpn values
+  
+  pdpn_table <- data.frame(
+    Sample = names(pdpn_counts),
+    Group = sample_info$group,
+    Normalized_expression = as.numeric(pdpn_counts)
+  )
+  
+  write.csv(
+    pdpn_table,
+    file.path(
+      output_dir,
+      "Pdpn_normalized_expression.csv"
+    ),
+    row.names = FALSE
+  )
+  
+  write.csv(
+    data.frame(
+      Group = names(pdpn_mean),
+      Mean_expression = as.numeric(pdpn_mean)
+    ),
+    file.path(
+      output_dir,
+      "Pdpn_group_mean_expression.csv"
+    ),
+    row.names = FALSE
+  )
+  
+  # Plot Pdpn expression
+  
+  group_colors <- c(
+    "IAneg_GFPneg" = "gold",
+    "IApos_GFPneg" = "deepskyblue",
+    "IApos_GFPpos" = "green3"
+  )
+  
+  barplot(
+    pdpn_counts,
+    las = 2,
+    col = group_colors[
+      as.character(sample_info$group)
+    ],
+    ylab = "Normalized Pdpn expression",
+    main = "Pdpn expression",
+    border = NA
+  )
+  
+  legend(
+    "topright",
+    legend = names(group_colors),
+    fill = group_colors,
+    cex = 0.7
+  )
+  
+  # Save Pdpn plot
+  
+  png(
+    file.path(
+      output_dir,
+      "Pdpn_expression.png"
+    ),
+    width = 1800,
+    height = 1400,
+    res = 200
+  )
+  
+  barplot(
+    pdpn_counts,
+    las = 2,
+    col = group_colors[
+      as.character(sample_info$group)
+    ],
+    ylab = "Normalized Pdpn expression",
+    main = "Pdpn expression",
+    border = NA
+  )
+  
+  legend(
+    "topright",
+    legend = names(group_colors),
+    fill = group_colors,
+    cex = 0.7
+  )
+  
+  dev.off()
+  
+} else {
+  
+  cat(
+    "\nPdpn was not found in the filtered count matrix.\n"
+  )
+  
+}
+
+
+# 19. Finish
+# ------------------------------------------------------------
+
+cat("\n====================================\n")
+cat("Analysis completed!\n")
+cat("Sample order: -- -> +- -> ++\n")
+cat("DESeq2 comparisons: 3\n")
+cat("TEC / aaTEC heatmap: completed if genes detected\n")
+cat("MHC class II heatmap: completed if genes detected\n")
+cat("Pdpn analysis: completed if gene detected\n")
+cat("Results saved in DESeq2_results folder.\n")
+cat("====================================\n")
